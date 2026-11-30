@@ -1,0 +1,53 @@
+## Multi virtual thread  (người 4: Nguyễn Phạm Hiếu Hòa - 2411142)
+
+1. Hệ thống thật nào? "Park" nghĩa là gì?
+
+Hệ thống thật là virtual thread của Java 21 (Project Loom, chính thức từ JEP 444 [1]), dùng được trong Spring Boot: mỗi request chạy trên một virtual thread riêng. Nhóm không chạy hệ thống thật mà mô phỏng nó bằng framework mô phỏng sự kiện rời rạc (DES) BKsyspeEvsim.
+
+Virtual thread rất rẻ nên không cần giới hạn số lượng. Trong mô hình, mỗi request là một virtual thread và không có giới hạn số virtual thread (thread_limit không được dùng). Nhưng code của virtual thread vẫn phải chạy trên một luồng thật của hệ điều hành, gọi là carrier. Thứ bị giới hạn là số carrier, không phải số virtual thread: mô hình cho số carrier bằng số lõi (cpu_slots = cores), giống mặc định của JDK [4].
+
+Park là khi một virtual thread phải dừng để chờ I/O (ví dụ chờ database): JVM ghi nhớ trạng thái của nó rồi gỡ nó khỏi carrier, nên carrier rảnh ra để chạy virtual thread khác. Khi I/O xong, virtual thread được gắn lại lên một carrier để chạy tiếp [3].
+
+Trong code, park nằm ở on_cpu_done: carrier được trả lại (_free_carriers += 1) trước khi start_io, rồi _dispatch giao carrier đó cho request đang chờ. Trong lúc chờ database, virtual thread đang park không giữ carrier nào, nó chỉ còn là một sự kiện IO_DONE đã hẹn sẵn.
+
+2. Trong mô phỏng này khác event loop ở những tham số nào? Khác biệt thật nào mô phỏng không thể hiện?
+
+Trong mô phỏng, hai cơ chế chỉ khác nhau ở hai chỗ:
+- Số carrier: event loop chỉ có một luồng (cpu_slots = 1), virtual thread có cpu_slots = cores carrier chạy song song.
+- Chi phí park: event loop không có, virtual thread cộng thêm park_cost vào đoạn CPU (xem mục 3).
+Phần còn lại giống hệt: một hàng chờ FIFO, đoạn CPU chạy đến hết mới nhả carrier, chờ I/O không giữ carrier, không giới hạn số request đang chờ database, cùng quy tắc queue_limit. Vì vậy khi đặt cores = 1 và park_cost = 0, kết quả hai mô hình trùng nhau từng con số (test test_one_core_and_no_park_cost_equals_the_event_loop). Khác biệt lộ ra khi tải CPU nặng: event loop chỉ dùng được 1 lõi (tối đa 1 / 5 ms = 200 req/s), còn virtual thread dùng được cả 2 lõi (400 req/s) (test test_cpu_heavy_load_event_loop_cannot_use_second_core).
+
+Những khác biệt thật mà mô phỏng không thể hiện:
+- Cách viết code: với virtual thread, lập trình viên viết code tuần tự và gọi hàm chặn như bình thường; với event loop phải viết callback hoặc async/await. Đây là khác biệt cho người lập trình, không làm đổi thời gian đáp ứng nên mô phỏng không đo được.
+- Bộ nhớ: mỗi virtual thread vẫn tốn bộ nhớ cho stack của nó. Mô hình không tính bộ nhớ, nên số virtual thread tăng bao nhiêu cũng được.
+- Pinning: virtual thread bị "ghim" (pinned) thì không gỡ khỏi carrier được khi chờ, nên carrier bị giữ suốt lúc chờ I/O, giống kernel thread. Ở Java 21, virtual thread bị ghim khi chạy trong khối hoặc hàm synchronized, hoặc khi chạy native method / foreign function [3]. Từ JDK 24, JEP 491 bỏ trường hợp synchronized [2], tài liệu Java 25 chỉ còn nêu native method / foreign function [5]. Mô hình luôn giả định park thành công. Nếu một request bị ghim, nó sẽ giữ carrier cả đoạn io_time, khi đó virtual thread chạy giống kernel thread với thread_limit = cores.
+- Bộ lập lịch: JDK dùng ForkJoinPool kiểu work stealing (mỗi carrier có hàng việc riêng và lấy việc của nhau khi rảnh) [1], còn mô hình dùng một hàng FIFO chung cho mọi carrier.
+- Đoạn CPU sau I/O: thực tế sau khi database trả lời, virtual thread cần carrier thêm một lần để xử lý kết quả và gửi trả lời. Mô hình bỏ đoạn này (quy ước chung của cả ba mô hình: một đoạn CPU rồi một đoạn I/O), on_io_done gọi respond ngay.
+- Database: mô hình coi database là độ trễ thuần, không có hàng chờ và không giới hạn số kết nối (chung cho cả ba mô hình).
+
+Một điểm mô hình khớp với thật: virtual thread của JDK không bị ngắt giữa chừng, chạy đến khi bị chặn mới nhả carrier [4], giống đoạn CPU không bị ngắt trong mô hình. Oracle cũng ghi rõ virtual thread không làm code chạy nhanh hơn, mục đích là tăng thông lượng chứ không giảm độ trễ [3]. Trong mô hình, thời gian CPU của mỗi request cũng không đổi giữa các cơ chế.
+
+3. park_cost lấy từ đâu? Nếu là giả định thì ghi rõ.
+
+park_cost là giả định của nhóm (ASSUMPTION), không có số đo thật: 0,001 ms (1 µs). Nhóm chọn nhỏ hơn ctx_switch_cost của kernel thread (0,01 ms, cũng là giả định) mười lần, với lập luận park do JVM tự làm trong user space, còn chuyển ngữ cảnh kernel thread phải qua hệ điều hành. Lập luận này là giả thiết, không phải số liệu từ nguồn nào.
+
+Cách tính trong code: park_cost được cộng mỗi lần một virtual thread bắt đầu một đoạn CPU, tức lúc được gắn vào carrier. Trong _dispatch, self.start_cpu(req, extra=self.cfg.park_cost) hẹn CPU_DONE sau cpu_time + park_cost. Đây là thời gian carrier bị chiếm thêm, nên ngoài việc làm request đó lâu hơn, nó còn làm các request sau chờ carrier lâu hơn một chút. Workload hiện tại mỗi request chỉ có đúng một đoạn CPU, nên park_cost được trả đúng một lần mỗi request (test test_park_cost_is_paid_once_per_request). Nếu sau này thêm đoạn CPU sau I/O thì mỗi đoạn CPU sẽ trả thêm một lần. DECISIONS.md ghi "mỗi lần nhả carrier": số lần vẫn như nhau, vì mỗi lần được gắn vào carrier thì có đúng một lần nhả ra.
+
+Vì là giả định nên nhóm chạy phân tích độ nhạy (results/sensitivity.csv). Cấu hình giữ mặc định: arrival_rate = 0,2 req/ms (200 req/s), cores = 2, cpu_mean = 5 ms, io_mean = 50 ms, cả hai theo phân phối mũ, đo 25 giây sau 5 giây khởi động, 20 seed mỗi mức. Chỉ đổi park_cost:
+
+  park_cost (ms)   resp_mean (ms) ± CI 95%   resp_p95 (ms)   cpu_utilization
+  0,0005           56,768 ± 0,203            156,84          0,5000
+  0,001            56,769 ± 0,203            156,84          0,5001
+  0,005            56,776 ± 0,203            156,85          0,5005
+
+Cùng seed thì cùng dãy request, nên có thể so từng cặp seed: tăng park_cost từ 0,0005 lên 0,005 ms (gấp 10 lần) làm resp_mean tăng 0,0084 ms (20 seed đều nằm trong khoảng 0,0076 đến 0,0092 ms), nhỏ hơn nửa độ rộng khoảng tin cậy (0,2 ms) khoảng 25 lần. Con số này khớp với cách tính ở trên: mỗi request thêm 0,0045 ms CPU, cộng khoảng 0,004 ms chờ carrier lâu hơn (wait_mean tăng từ 1,5827 lên 1,5866 ms).
+
+Kết luận: các kết luận lớn không phụ thuộc vào giá trị park_cost. Virtual thread hơn event loop vì dùng được nhiều lõi, và hơn kernel thread khi thread_limit nhỏ so với số request đang chờ I/O (ví dụ io_mean = 500 ms với thread_limit = 64). Chênh lệch ở các chỗ đó từ khoảng 1 ms đến hàng nghìn ms, lớn hơn rất nhiều so với ảnh hưởng 0,008 ms của park_cost.
+Ngược lại, khi kernel thread chưa chạm thread_limit (ví dụ io_mean = 5 và 50 ms với thread_limit = 64 trong results/summary.md), virtual thread chỉ thấp hơn kernel thread từ khoảng 0,01 ms (tải nhẹ) đến khoảng 0,5 ms (arrival_rate = 0,36). Chênh lệch này hoàn toàn đến từ giả định park_cost (0,001 ms) nhỏ hơn ctx_switch_cost (0,01 ms): khi đặt hai chi phí bằng nhau (ctx_switch_cost = park_cost = 0,001; thread_limit = 64; io_mean = 50 và 5; arrival_rate = 0,2 và 0,36; seed 1 đến 3), run_once cho kernel thread và virtual thread có resp_mean trùng nhau từng chữ số. Vì vậy ở các cấu hình đó không kết luận được "virtual thread nhanh hơn kernel thread", chỉ nói được hai cơ chế như nhau khi kernel thread còn đủ thread.
+
+Nguồn:
+[1] JEP 444: Virtual Threads (Java 21). https://openjdk.org/jeps/444
+[2] JEP 491: Synchronize Virtual Threads without Pinning (JDK 24). https://openjdk.org/jeps/491
+[3] Oracle, "Virtual Threads", Java SE 21 Core Libraries. https://docs.oracle.com/en/java/javase/21/core/virtual-threads.html
+[4] G. Morling, "Loom and Thread Fairness". https://morling.dev/blog/loom-and-thread-fairness
+[5] Oracle, "Virtual Threads", Java SE 25 Core Libraries. https://docs.oracle.com/en/java/javase/25/core/virtual-threads.html
